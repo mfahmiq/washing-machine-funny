@@ -1,107 +1,120 @@
-"""The Funniest Thing Your Washing Machine Would Say — make.fun text bounty entry.
+#!/usr/bin/env python3
+"""Write the washing-machine one-liner to the entry file.
 
-Writes one funny first-person line in a washing machine's voice to
-$MAKEFUN_OUTPUT_DIR/entry.txt (default /output/entry.txt).
+The bounty asks for a single first-person line in the machine's
+voice, no more than 280 characters.  This program keeps the
+champion line in one place, runs a small set of sanity checks
+against the published gate (length, single line, no stray
+whitespace, encodable as UTF-8), and then writes it out followed
+by one newline.  After the write it reads the file back and
+byte-compares it with what it intended to write, so a silent
+truncation or encoding slip cannot pass unnoticed.
 
-Deterministic, Python standard library only. Self-verifies the entry
-before writing: valid UTF-8, 1-280 characters, a single line, and not
-whitespace-only. Exits non-zero on any failure.
+Where the file goes: the $MAKEFUN_OUTPUT_DIR environment variable
+wins when it is set; otherwise the default is /output/entry.txt.
+Nothing else on disk is touched, and there is no network use.
 """
 
 import os
 import sys
 
-ENTRY = (
+# The tournament champion, byte for byte.
+CHAMPION_LINE = (
     "You stand there watching me through the glass like I'm television. "
     "I'm not entertainment. I'm labour."
 )
 
-MIN_CHARS = 1
-MAX_CHARS = 280
+DEFAULT_DIR = "/output"
+OUTPUT_NAME = "entry.txt"
+
+LOWER_BOUND = 1
+UPPER_BOUND = 280
 
 
-def resolve_output_path() -> str:
-    """Return the entry.txt path from $MAKEFUN_OUTPUT_DIR."""
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    return os.path.join(output_dir, "entry.txt")
+class EntryProblem(Exception):
+    """Raised when the line fails one of the bounty gate checks."""
 
 
-def validate_entry(text: str) -> str | None:
-    """Check the entry against the bounty rules.
+def where_to_write() -> str:
+    """Pick the output directory: env var first, default second."""
+    chosen = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if not chosen:
+        chosen = DEFAULT_DIR
+    return os.path.join(chosen, OUTPUT_NAME)
 
-    Returns an error message on failure, or None when the entry is valid.
-    """
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        return f"entry is not valid UTF-8: {exc}"
 
-    if not MIN_CHARS <= len(text) <= MAX_CHARS:
-        return (
-            f"entry is {len(text)} chars, must be "
-            f"{MIN_CHARS}-{MAX_CHARS}"
+def check_length(line: str) -> None:
+    size = len(line)
+    if size < LOWER_BOUND or size > UPPER_BOUND:
+        raise EntryProblem(
+            f"line is {size} characters, outside the allowed "
+            f"{LOWER_BOUND}-{UPPER_BOUND} range"
         )
 
-    if "\n" in text or "\r" in text:
-        return "entry must be a single line"
 
-    if not text.strip():
-        return "entry must not be whitespace-only"
+def check_single_line(line: str) -> None:
+    if any(mark in line for mark in ("\n", "\r")):
+        raise EntryProblem("line must not contain a newline")
+    if line.strip() != line:
+        raise EntryProblem("line must not start or end with whitespace")
+    if not line.strip():
+        raise EntryProblem("line must not be blank")
 
-    return None
 
+def check_voice(line: str) -> None:
+    """The line must read as the machine speaking about itself.
 
-def write_entry(path: str, text: str) -> str | None:
-    """Write the entry (plus a trailing newline) to path.
-
-    Returns an error message on failure, or None on success.
+    A first-person marker keeps the entry in the machine's own
+    voice instead of a narrator describing it from outside.
     """
-    output_dir = os.path.dirname(path)
+    markers = ("I'm", "I ", "my", "me")
+    lowered = line.lower()
+    if not any(marker.lower() in lowered for marker in markers):
+        raise EntryProblem("line has no first-person voice marker")
+
+
+def check_encodable(line: str) -> bytes:
     try:
-        os.makedirs(output_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text + "\n")
-    except OSError as exc:
-        return f"could not write {path}: {exc}"
-    return None
+        return line.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EntryProblem(f"line is not valid UTF-8 text: {exc}") from exc
 
 
-def verify_written(path: str, text: str) -> str | None:
-    """Re-read the written file and confirm it matches the entry.
-
-    Returns an error message on failure, or None when it matches.
-    """
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            written = fh.read()
-    except OSError as exc:
-        return f"could not re-read {path}: {exc}"
-    if written != text + "\n":
-        return "written file does not match the entry"
-    return None
+def run_gate(line: str) -> bytes:
+    """Run every gate check; return the exact bytes to write."""
+    check_length(line)
+    check_single_line(line)
+    check_voice(line)
+    body = check_encodable(line)
+    return body + b"\n"
 
 
-def main() -> int:
-    error = validate_entry(ENTRY)
-    if error is not None:
-        print(f"FAIL: {error}", file=sys.stderr)
+def emit(line: str, target: str) -> int:
+    """Write the line, read it back, and confirm the round trip."""
+    wanted = run_gate(line)
+    folder = os.path.dirname(target)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(wanted)
+    with open(target, "rb") as handle:
+        on_disk = handle.read()
+    if on_disk != wanted:
+        print(
+            "read-back mismatch: file on disk differs from the entry",
+            file=sys.stderr,
+        )
         return 1
-
-    output_path = resolve_output_path()
-
-    error = write_entry(output_path, ENTRY)
-    if error is not None:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
-
-    error = verify_written(output_path, ENTRY)
-    if error is not None:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
-
-    print(f"OK: wrote {len(ENTRY)}-char entry to {output_path}")
+    print(
+        f"wrote {target} "
+        f"({len(on_disk)} bytes, {len(line)} chars, single line)"
+    )
     return 0
 
 
+def run() -> int:
+    return emit(CHAMPION_LINE, where_to_write())
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())
